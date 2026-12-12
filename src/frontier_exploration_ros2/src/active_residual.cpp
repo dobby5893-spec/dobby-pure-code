@@ -27,7 +27,9 @@ ObservationRay traceObservationRay(const octomap::OcTree & tree,const ResidualPo
  const double lz=bz+2*(sensor.qw*cz+ux*cyp-uy*cx);
  const double pitch=std::atan2(lz,std::hypot(lx,ly));
  if(pitch<sensor.min_pitch || pitch>sensor.max_pitch)return {RayOpportunity::OutsideFov,{}};
- octomap::KeyRay ray;octomap::OcTreeKey end;
+ // computeRayKeys resets its buffer. Avoid allocating it for every height/yaw.
+ thread_local octomap::KeyRay ray;
+ octomap::OcTreeKey end;
  if(!tree.coordToKeyChecked(target,end) || !tree.computeRayKeys(origin,target,ray))return {};
  for(const auto & key:ray) {
   const auto * node=tree.search(key);
@@ -169,7 +171,7 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
  SpatialPlan out;out.region=std::move(region);out.region.retry_limit=retries;out.epoch=epoch;out.region.route_origin=std::make_pair(body.x,body.y);
  out.region.evaluated_origins.insert({int64_t(std::floor(body.x/.35)),int64_t(std::floor(body.y/.35))});
  const auto begin=Clock::now();const auto deadline=begin+std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(budget));
- config.search_deadline=deadline;OccupancyGrid2d grid(*pair.floor);const int width=grid.getSizeX(),count=width*grid.getSizeY();
+ config.search_deadline=deadline;OccupancyGrid2d grid(*pair.floor);const int width=grid.getSizeX();
  out.evidence=beginMapEvidence(pair,body.x,body.y,boundary,margin);
  const double floor_z=pair.floor->info.origin.position.z;
  const double feet_z=body.z-config.support_reference_height;
@@ -283,7 +285,8 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
        return observationCoversCandidate(pair,visit,option,config.support_probe_depth,
            std::max({.8,config.body_height,sensor.z}));
      });
-     if(equivalent){out.region.attempts.erase(cell);return false;}
+     // A covered direction does not rule out a different ray at this XY.
+     if(equivalent)continue;
      // Nearby observations can see different voxels around an occluder.
      // Suppress another attempt only after comparing the actual coverage.
      const auto redundant=!option.ingress_review && std::any_of(out.region.attempts.begin(),out.region.attempts.end(),
@@ -298,7 +301,7 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
            observationCoversCandidate(pair,visit,option,config.support_probe_depth,
              std::max({.8,config.body_height,sensor.z})));
        });
-     if(redundant)return false;
+     if(redundant)continue;
      option.region_bounds=region_box;
      auto route_config=config;route_config.search_deadline=std::min(deadline,Clock::now()+
        std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(std::min(4.,std::max(.5,budget/10.)))));
@@ -365,45 +368,69 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
     // Drain already validated options before allocating another candidate batch.
    } else if(out.region.enumerated) {
     std::vector<int> retry;
-    for(const auto & a:out.region.attempts)if(a.second.outcome==SpatialOutcome::Timeout && !a.second.arrived && a.second.retries<retries)retry.push_back(a.first);
+    for(const auto & a:out.region.attempts)if(a.second.needsRetry(retries))retry.push_back(a.first);
     for(int cell:retry){if(tested++>=batch)break;evaluate(cell,out.region.attempts[cell].retries+1);}
    } else {
-    // Rank a stable lattice by standoff and interleave directions around the
-    // target. The rank advances across budget slices, independently of map
-    // arrival ordering. This is scheduling only, never proof coverage.
-    std::array<std::vector<std::pair<double,int>>,8> sectors;
-    std::set<int> safe_cells;
-    for(const auto & stance:safe_history) {
-     int x,y;
-     if(grid.worldToMapNoThrow(stance.x,stance.y,x,y))safe_cells.insert(y*width+x);
+    if(!out.region.order) {
+     // Restrict sorting to the same 0.1..4 m annulus used by the ray test.
+     // Use observed surface hints for ordering only, keeping projected and
+     // unobserved cells in the same pass. All endpoints still use SurfaceGraph.
+     int left=width,right=0,bottom=grid.getSizeY(),top=0;
+     for(int cell:frontier) {
+      left=std::min(left,cell%width);right=std::max(right,cell%width);
+      bottom=std::min(bottom,cell/width);top=std::max(top,cell/width);
+     }
+     const int radius=int(std::ceil(4./grid.map().info.resolution))+1;
+     std::set<int> safe_cells;
+     for(const auto & stance:safe_history) {
+      int x,y;
+      if(grid.worldToMapNoThrow(stance.x,stance.y,x,y))safe_cells.insert(y*width+x);
+     }
+     std::array<std::vector<std::pair<double,int>>,8> sectors;
+     const double mid_x=(region_box.min_x+region_box.max_x)*.5,mid_y=(region_box.min_y+region_box.max_y)*.5;
+     for(int row=std::max(0,bottom-radius);row<=std::min(int(grid.getSizeY())-1,top+radius);++row) {
+      budgetCheck(deadline);
+      for(int col=std::max(0,left-radius);col<=std::min(width-1,right+radius);++col) {
+       const auto xy=grid.mapToWorld(col,row);
+       if(!is_inside_exploration_boundary(xy,boundary,margin))continue;
+       const auto [x,y]=xy;
+       double distance=INFINITY;
+       for(int target:frontier) {
+        const auto t=grid.mapToWorld(target%width,target/width);
+        const double d=std::hypot(t.first-x,t.second-y);
+        if(d>=.1)distance=std::min(distance,d);
+       }
+       if(distance>4.)continue;
+       const int cell=row*width+col;
+       const int angle=std::min(7,int((std::atan2(y-mid_y,x-mid_x)+M_PI)*4/M_PI));
+       double rank=std::abs(distance-.8)+.05*std::hypot(x-mid_x,y-mid_y);
+       for(double z=floor_z-config.support_probe_depth;z<=floor_z+config.max_step_height;z+=voxel) {
+        const auto * node=pair.tree->search(x,y,z);
+        if(node && pair.tree->isNodeOccupied(node)){rank-=.4;break;}
+       }
+       if(safe_cells.count(cell))rank=-1.;
+       sectors[angle].emplace_back(rank,cell);
+      }
+     }
+     size_t longest=0;
+     for(auto & sector:sectors){std::sort(sector.begin(),sector.end());longest=std::max(longest,sector.size());}
+     auto order=std::make_shared<std::vector<int>>();
+     for(size_t i=0;i<longest;++i)for(const auto & sector:sectors)if(i<sector.size())order->push_back(sector[i].second);
+     out.region.order=std::move(order);
     }
-    const double mid_x=(region_box.min_x+region_box.max_x)*.5,mid_y=(region_box.min_y+region_box.max_y)*.5;
-    for(int i=0;i<count;++i) {
-      const auto [x,y]=grid.mapToWorld(i%width,i/width);
-      const double dx=std::max({region_box.min_x-x,x-region_box.max_x,0.});
-      const double dy=std::max({region_box.min_y-y,y-region_box.max_y,0.});
-      const double distance=std::hypot(dx,dy);
-      const int angle=std::min(7,int((std::atan2(y-mid_y,x-mid_x)+M_PI)*4/M_PI));
-      // Historical positions only seed ordering; all current footprint,
-      // support, visibility and route checks still run on this snapshot.
-      sectors[angle].emplace_back(safe_cells.count(i) && distance<=4.?-1.:
-        std::abs(distance-.8)+.05*std::hypot(x-mid_x,y-mid_y),i);
-    }
-    size_t longest=0;
-    for(auto & sector:sectors){std::sort(sector.begin(),sector.end());longest=std::max(longest,sector.size());}
-    std::vector<int> order;order.reserve(count);
-    for(size_t i=0;i<longest;++i)for(const auto & sector:sectors)if(i<sector.size())order.push_back(sector[i].second);
+    const auto & order=*out.region.order;
+    const int count=static_cast<int>(order.size());
     if(out.region.scan_remaining<0)out.region.scan_remaining=count;
-    for(;out.region.scan_remaining>0 && tested<batch;) {
+    const auto slice=Clock::now()+std::chrono::milliseconds(100);
+    while(out.region.scan_remaining>0) {
+     // Yield after expensive route checks. Amortize cheap rejections without delaying a
+     // selected goal. Review jobs retain their explicit sample budget.
+     if(tested && (Clock::now()>=slice || out.route_ms>0.) && !out.region.ingress_review && !out.selected)break;
+     if(tested>=batch && (out.selected || out.region.ingress_review))break;
      budgetCheck(deadline);const int cell=order[out.region.cursor%count];
      out.region.cursor=(out.region.cursor+1)%count;--out.region.scan_remaining;
-     // A 2D disconnection identifies a hypothesis for SurfaceGraph,
-     // not a veto. Station footprints and every 3D route still require evidence.
-     auto xy=grid.mapToWorld(cell%width,cell/width);if(!is_inside_exploration_boundary(xy,boundary,margin))continue;
-     bool near=false;for(int target:frontier) {
-      auto t=grid.mapToWorld(target%width,target/width);double d=std::hypot(t.first-xy.first,t.second-xy.second);if(d>=.1 && d<=4.){near=true;break;}
-     }
-     if(!near || std::hypot(xy.first-body.x,xy.second-body.y)<=.35)continue;
+     auto xy=grid.mapToWorld(cell%width,cell/width);
+     if(std::hypot(xy.first-body.x,xy.second-body.y)<=.35)continue;
      const auto cooling=std::find_if(recent.begin(),recent.end(),[&](const auto & visit) {
        return visit.cell==cell && pair.source_stamp<visit.verified_at+visit_cooldown && !visit.fresh_cloud;
      });
